@@ -2,169 +2,196 @@
 
 namespace App\Services;
 
-use App\Models\Cliente;
-use App\Models\Pedido;
-use App\Models\DetallePedido;
-use App\Models\Pago;
-use App\Models\Direccion;
+use App\Contracts\ShippingCostCalculator;
+use App\Domain\Orders\PedidoEstado;
 use App\Models\Carrito;
+use App\Models\Cliente;
+use App\Models\DetallePedido;
+use App\Models\ElementoCarrito;
+use App\Models\Pedido;
+use App\Models\VarianteProducto;
+use App\Support\Money;
+use DomainException;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
-use Exception;
 
 class CheckoutService
 {
-    private $carritoService;
+    public function __construct(
+        private CarritoService $carritoService,
+        private DireccionService $direccionService,
+        private PedidoInventarioService $inventory,
+        private CheckoutPricingService $pricing,
+        private ShippingCostCalculator $shipping,
+    ) {}
 
-    // Inyectamos el servicio del carrito
-    public function __construct(CarritoService $carritoService)
-    {
-        $this->carritoService = $carritoService;
-    }
-
-    /* =========================================================
-       MÉTODOS PÚBLICOS 
-       ========================================================= */
-
-    /**
-     * Valida y prepara los datos para renderizar la vista de checkout (Paso 2).
-     */
     public function prepararVistaCheckout(): array
     {
-        $carrito = $this->carritoService->obtenerCarritoActual();
+        $cart = $this->carritoService->obtenerCarritoActual();
 
-        if (!$carrito || $carrito->elementos->count() === 0) {
-            return ['es_valido' => false, 'carrito' => null];
-        }
-
-        return ['es_valido' => true, 'carrito' => $carrito];
+        return $cart && $cart->elementos->isNotEmpty()
+            ? ['es_valido' => true, 'carrito' => $cart]
+            : ['es_valido' => false, 'carrito' => null];
     }
 
-    /**
-     * Procesa la orden de compra y reserva el pedido (Paso 2).
-     */
-    public function procesarCompra(array $datosValidados): Pedido
+    public function obtenerPedidoRecuperable(?string $numeroPedido = null): ?Pedido
     {
-        // 1. Buscamos primero si ya existe un pedido pendiente para este email
-        // Esto evita que una petición duplicada falle si la primera ya tuvo éxito.
-        $cliente = Cliente::where('email', $datosValidados['email'])->first();
-        if ($cliente) {
-            $pedidoExistente = Pedido::where('cliente_id', $cliente->id)
-                ->where('estado', 'pendiente')
-                ->latest()
+        $orderId = session()->get('last_checkout_order_id');
+        $ownerHash = $this->carritoService->obtenerHashPropietarioActual();
+
+        if ((! $orderId && ! $numeroPedido) || ! $ownerHash) {
+            return null;
+        }
+
+        $query = Pedido::with(['detalles.variante.producto.imagenes', 'pagos'])
+            ->where('session_token_hash', $ownerHash)
+            ->whereIn('estado', [
+                PedidoEstado::Creado->value,
+                PedidoEstado::Reservado->value,
+                PedidoEstado::PendientePago->value,
+            ])
+            ->where('expires_at', '>', now());
+
+        if ($numeroPedido) {
+            $query->where('numero_pedido', $numeroPedido);
+        } else {
+            $query->whereKey($orderId);
+        }
+
+        return $query->first();
+    }
+
+    public function procesarCompra(array $validatedData): Pedido
+    {
+        $order = $this->crearPedido($validatedData);
+        $this->inventory->reservar($order);
+
+        session()->put('last_checkout_order_id', $order->id);
+
+        return $order->fresh();
+    }
+
+    public function crearPedido(array $validatedData): Pedido
+    {
+        $sessionTokenHash = $this->carritoService->obtenerHashPropietarioActual(true);
+        $currentCart = $this->carritoService->obtenerCarritoActual();
+
+        if (! $currentCart && session()->has('last_checkout_order_id')) {
+            $previousOrder = Pedido::whereKey(session()->get('last_checkout_order_id'))
+                ->where('session_token_hash', $sessionTokenHash)
                 ->first();
-            if ($pedidoExistente) {
-                return $pedidoExistente; // Retornamos el pedido existente en lugar de lanzar error
+            if ($previousOrder) {
+                return $previousOrder;
             }
         }
-        // 2. Si no existe, procedemos con la lógica normal
-        $carrito = $this->carritoService->obtenerCarritoActual();
-
-        if (!$carrito || $carrito->elementos->count() === 0) {
-            throw new Exception('El carrito está vacío o la sesión expiró.');
+        if (! $currentCart || ! $sessionTokenHash) {
+            throw new DomainException('No existe un carrito válido para esta sesión.');
         }
 
-        return DB::transaction(function () use ($datosValidados, $carrito) {
-            $cliente = $this->guardarCliente($datosValidados);
-            $this->guardarDireccion($cliente->id, $datosValidados);
-            $pedido = $this->generarPedido($cliente->id, $datosValidados, $carrito->total);
-            $this->procesarDetallesYStock($pedido->id, $carrito);
-            $this->limpiarCarrito($carrito);
-            return $pedido;
-        });
-    }
+        return DB::transaction(function () use ($validatedData, $currentCart, $sessionTokenHash): Pedido {
+            $cart = Carrito::whereKey($currentCart->id)
+                ->where('token_sesion', $currentCart->token_sesion)
+                ->lockForUpdate()
+                ->first();
+            if (! $cart) {
+                throw new DomainException('El carrito ya no está disponible.');
+            }
 
-    /**
-     * Registra el pago en la base de datos y actualiza el pedido (Paso 3).
-     */
-    public function registrarPago(Pedido $pedido, string $metodoPago): Pago
-    {
-        return DB::transaction(function () use ($pedido, $metodoPago) {
+            $existingOrder = Pedido::where('carrito_id', $cart->id)->first();
+            if ($existingOrder) {
+                if (! hash_equals((string) $existingOrder->session_token_hash, $sessionTokenHash)) {
+                    throw new DomainException('El pedido pertenece a otra sesión.');
+                }
 
-            // 1. Crear el registro en la tabla pagos
-            $pago = Pago::create([
-                'pedido_id' => $pedido->id,
-                'metodo_pago' => $metodoPago,
-                'id_transaccion' => 'TRX-' . strtoupper(Str::random(10)), // Simulación del ID de pasarela
-                'monto' => $pedido->total,
-                'estado_pago' => 'aprobado',
-                'respuesta_pasarela' => 'Pago procesado exitosamente'
+                return $existingOrder;
+            }
+
+            $items = ElementoCarrito::where('carrito_id', $cart->id)->orderBy('variante_id')->get();
+            if ($items->isEmpty()) {
+                throw new DomainException('El carrito está vacío.');
+            }
+
+            $variants = VarianteProducto::with([
+                'producto.promociones',
+                'producto.categoria.promociones',
+            ])->whereIn('id', $items->pluck('variante_id'))
+                ->orderBy('id')
+                ->lockForUpdate()
+                ->get()
+                ->keyBy('id');
+
+            $snapshots = [];
+            $subtotalCents = 0;
+            $discountCents = 0;
+            foreach ($items as $item) {
+                $variant = $variants->get($item->variante_id);
+                if (! $variant || ! $variant->producto || ! $variant->producto->esta_activo) {
+                    throw new DomainException('Uno de los productos ya no está disponible.');
+                }
+                if ($variant->stock < $item->cantidad) {
+                    throw new DomainException('El stock disponible cambió. Revisa tu carrito.');
+                }
+
+                $price = $this->pricing->snapshot($variant);
+                $subtotalCents += $price['base_cents'] * $item->cantidad;
+                $discountCents += $price['discount_cents'] * $item->cantidad;
+                $snapshots[] = [$item, $variant, $price];
+            }
+
+            $shippingCents = $this->shipping->calculate($validatedData);
+            $totalCents = max(0, $subtotalCents - $discountCents + $shippingCents);
+            $client = $this->guardarClienteSinSobrescribir($validatedData);
+            if ($validatedData['metodo_entrega'] === 'domicilio') {
+                $this->direccionService->guardarComoPredeterminada($client, $validatedData);
+            }
+
+            $order = Pedido::create([
+                'cliente_id' => $client->id,
+                'carrito_id' => $cart->id,
+                'carrito_token_hash' => hash('sha256', $cart->token_sesion),
+                'session_token_hash' => $sessionTokenHash,
+                'checkout_idempotency_key' => hash('sha256', 'checkout:'.$cart->id.':'.$sessionTokenHash),
+                'numero_pedido' => 'PED-'.Str::upper((string) Str::ulid()),
+                'direccion_envio' => $validatedData['direccion_envio'],
+                'referencia' => $validatedData['referencia'] ?? null,
+                'subtotal' => Money::decimal($subtotalCents),
+                'descuento_total' => Money::decimal($discountCents),
+                'costo_envio' => Money::decimal($shippingCents),
+                'total' => Money::decimal($totalCents),
+                'estado' => PedidoEstado::Creado->value,
+                'expires_at' => now()->addMinutes(config('pedidos.expiration_minutes', 30)),
             ]);
 
-            // 2. Actualizar el estado del pedido maestro a 'pagado'
-            $pedido->update(['estado' => 'pagado']);
+            foreach ($snapshots as [$item, $variant, $price]) {
+                DetallePedido::create([
+                    'pedido_id' => $order->id,
+                    'variante_id' => $variant->id,
+                    'producto_nombre' => $variant->producto->nombre,
+                    'sku' => $variant->sku,
+                    'variante_descripcion' => collect([$variant->color, $variant->especificacion])->filter()->implode(' / ') ?: null,
+                    'precio_base_unitario' => Money::decimal($price['base_cents']),
+                    'descuento_unitario' => Money::decimal($price['discount_cents']),
+                    'precio_unitario' => Money::decimal($price['unit_cents']),
+                    'cantidad' => $item->cantidad,
+                    'subtotal_linea' => Money::decimal($price['unit_cents'] * $item->cantidad),
+                ]);
+            }
 
-            return $pago;
-        });
+            return $order;
+        }, 3);
     }
 
-    /* =========================================================
-       MÉTODOS PRIVADOS 
-       ========================================================= */
-
-    private function guardarCliente(array $datos): Cliente
+    private function guardarClienteSinSobrescribir(array $data): Cliente
     {
-        return Cliente::updateOrCreate(
-            ['email' => $datos['email']],
+        return Cliente::firstOrCreate(
+            ['email' => $data['email']],
             [
-                'nombres' => $datos['nombres'],
-                'apellidos' => $datos['apellidos'],
-                'telefono' => $datos['telefono'],
+                'nombres' => $data['nombres'],
+                'apellidos' => $data['apellidos'],
+                'telefono' => $data['telefono'],
                 'tipo_documento' => 'DNI',
-                'numero_documento' => $datos['documento'],
+                'numero_documento' => $data['documento'],
             ]
         );
-    }
-
-    private function generarPedido(int $clienteId, array $datos, float $totalCarrito): Pedido
-    {
-        return Pedido::create([
-            'cliente_id' => $clienteId,
-            'numero_pedido' => 'PED-' . strtoupper(Str::random(8)),
-            'direccion_envio' => $datos['direccion_envio'],
-            'referencia' => $datos['referencia'] ?? null,
-            'total' => $totalCarrito,
-            'estado' => 'pendiente', // Nace pendiente hasta que pague en el Paso 3
-        ]);
-    }
-
-    private function procesarDetallesYStock(int $pedidoId, Carrito $carrito): void
-    {
-        foreach ($carrito->elementos as $item) {
-
-            if ($item->variante->stock < $item->cantidad) {
-                throw new Exception("Stock insuficiente para: " . $item->variante->producto->nombre);
-            }
-
-            DetallePedido::create([
-                'pedido_id' => $pedidoId,
-                'variante_id' => $item->variante_id,
-                'cantidad' => $item->cantidad,
-                'precio_unitario' => $item->precio_unitario_real,
-            ]);
-
-            // Reducimos el inventario físico al instante
-            $item->variante->decrement('stock', $item->cantidad);
-        }
-    }
-
-    private function limpiarCarrito(Carrito $carrito): void
-    {
-        $carrito->elementos()->delete();
-        $carrito->delete();
-        session()->forget('carrito_token');
-    }
-
-
-    private function guardarDireccion(int $clienteId, array $datos): void
-    {
-        Direccion::create([
-            'cliente_id' => $clienteId,
-            // Si no viene distrito (porque es retiro), le ponemos '150101' (Lima Centro)
-            'distrito_id' => $datos['distrito'] ?? '150101',
-            'direccion_exacta' => $datos['direccion_envio'],
-            'referencia' => $datos['referencia'] ?? null,
-            'is_predeterminada' => true
-        ]);
     }
 }

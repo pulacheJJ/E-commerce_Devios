@@ -1,11 +1,17 @@
 <x-layouts.admin>
     <x-slot:title>Editar Producto | DEVIOZ</x-slot:title>
 
-    <div class="admin-container" style="max-width: 1200px;">
+    <div class="admin-container admin-container--wide">
         <header class="admin-header">
             <h1 class="admin-header__title">Editar: {{ $producto->nombre }}</h1>
             <a href="{{ route('admin.productos.index') }}" class="btn btn--outline">Volver</a>
         </header>
+
+        @if ($errors->any())
+            <div role="alert" class="product-form-alert">
+                Existen campos por corregir. Revisa la información marcada antes de guardar.
+            </div>
+        @endif
 
         <form action="{{ route('admin.productos.update', $producto) }}" method="POST" enctype="multipart/form-data">
             @csrf
@@ -36,7 +42,7 @@
                                 <select name="categoria_id" class="form-select" required>
                                     @foreach ($categorias as $cat)
                                         <option value="{{ $cat->id }}"
-                                            {{ $producto->categoria_id == $cat->id ? 'selected' : '' }}>
+                                            {{ old('categoria_id', $producto->categoria_id) == $cat->id ? 'selected' : '' }}>
                                             {{ $cat->nombre }}</option>
                                     @endforeach
                                 </select>
@@ -67,30 +73,45 @@
                                     </tr>
                                 </thead>
                                 <tbody id="variantes-container">
-                                    @foreach ($producto->variantes as $index => $variante)
-                                        <tr class="variante-row">
+                                    @php
+                                        $variantesFormulario = old('variantes', $producto->variantes->map(fn ($variante) => [
+                                            'id' => $variante->id,
+                                            'sku' => $variante->sku,
+                                            'color' => $variante->color,
+                                            'especificacion' => $variante->especificacion,
+                                            'precio' => $variante->precio,
+                                            'precio_oferta' => $variante->precio_oferta,
+                                            'stock' => $variante->stock,
+                                        ])->all());
+                                    @endphp
+                                    @foreach ($variantesFormulario as $index => $variante)
+                                        <tr class="variante-row" data-variant-index="{{ $index }}">
                                             <td>
                                                 <input type="hidden" name="variantes[{{ $index }}][id]"
-                                                    value="{{ $variante->id }}">
+                                                    value="{{ $variante['id'] ?? '' }}">
                                                 <input type="text" name="variantes[{{ $index }}][sku]"
-                                                    class="form-input form-input--sm" value="{{ $variante->sku }}"
-                                                    placeholder="SKU">
+                                                    class="form-input form-input--sm" value="{{ $variante['sku'] ?? '' }}"
+                                                    placeholder="SKU" required
+                                                    @error("variantes.$index.sku") aria-invalid="true" @enderror>
+                                                @error("variantes.$index.sku")
+                                                    <small class="variant-field-error">{{ $message }}</small>
+                                                @enderror
                                             </td>
 
                                             <td>
                                                 <input type="text" name="variantes[{{ $index }}][color]"
                                                     class="form-input form-input--sm mb-5"
-                                                    value="{{ $variante->color }}" placeholder="Color">
+                                                    value="{{ $variante['color'] ?? '' }}" placeholder="Color">
                                                 <input type="text"
                                                     name="variantes[{{ $index }}][especificacion]"
                                                     class="form-input form-input--sm"
-                                                    value="{{ $variante->especificacion }}" placeholder="Esp.">
+                                                    value="{{ $variante['especificacion'] ?? '' }}" placeholder="Esp.">
                                             </td>
 
                                             <td>
                                                 <input type="number" step="0.01"
                                                     name="variantes[{{ $index }}][precio]"
-                                                    class="form-input form-input--sm" value="{{ $variante->precio }}"
+                                                    class="form-input form-input--sm" value="{{ $variante['precio'] ?? '' }}"
                                                     required>
                                             </td>
 
@@ -98,12 +119,12 @@
                                                 <input type="number" step="0.01"
                                                     name="variantes[{{ $index }}][precio_oferta]"
                                                     class="form-input form-input--sm"
-                                                    value="{{ $variante->precio_oferta }}">
+                                                    value="{{ $variante['precio_oferta'] ?? '' }}">
                                             </td>
 
                                             <td>
                                                 <input type="number" name="variantes[{{ $index }}][stock]"
-                                                    class="form-input form-input--sm" value="{{ $variante->stock }}"
+                                                    class="form-input form-input--sm" value="{{ $variante['stock'] ?? 0 }}"
                                                     required>
                                             </td>
 
@@ -125,7 +146,7 @@
                         <div class="image-grid mb-20">
                             @foreach ($producto->imagenes as $img)
                                 <div class="preview-item">
-                                    <img src="{{ asset('storage/' . $img->ruta_imagen) }}" alt="Img">
+                                    <img src="{{ $img->url }}" alt="Img">
                                     @if ($img->es_principal)
                                         <span class="badge-principal">Principal</span>
                                     @endif
@@ -133,7 +154,7 @@
                             @endforeach
                         </div>
 
-                        <hr style="border-color: rgba(255,255,255,0.05); margin: 15px 0;">
+                        <hr class="product-divider">
 
                         <h3>Añadir Nuevas (Opcional)</h3>
                         <div class="form-group">
